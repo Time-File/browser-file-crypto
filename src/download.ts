@@ -169,7 +169,7 @@ async function downloadAndDecryptOnce(
 
   if (response.body) {
     let downloadShare = 50;
-    const source = await openBody(response.body, (receivedBytes) => {
+    const source = await openBody(resumableBody(url, response, totalBytes), (receivedBytes) => {
       if (!totalBytes) return;
       const ratio = Math.min(receivedBytes / totalBytes, 1);
       report('downloading', Math.round(ratio * downloadShare));
@@ -249,7 +249,7 @@ async function downloadAndDecryptStreamOnce(
   let decrypted: Blob;
 
   if (response.body) {
-    const source = await openBody(response.body, (receivedBytes) => {
+    const source = await openBody(resumableBody(url, response, totalBytes), (receivedBytes) => {
       if (!totalBytes) return;
       report('downloading', Math.round(Math.min(receivedBytes / totalBytes, 1) * 95));
     });
@@ -304,6 +304,76 @@ async function fetchEncrypted(url: string): Promise<Response> {
     );
   }
   return response;
+}
+
+/** @internal */
+const MAX_RESUME_ATTEMPTS = 3;
+
+/**
+ * Wraps a response body so that a connection dropped midway is picked up
+ * again with a `Range` request from the first byte not yet received, instead
+ * of failing the whole download. Bytes pass through unchanged, so decryption
+ * downstream never sees the break.
+ *
+ * A resume is used only when the total size is known (Content-Length) and the
+ * server answers `206` for exactly the rest of a file of that size. Otherwise,
+ * after `MAX_RESUME_ATTEMPTS` breaks, or when the download was aborted, the
+ * original error is thrown.
+ *
+ * @internal
+ */
+function resumableBody(
+  url: string,
+  response: Response,
+  totalBytes: number | undefined
+): ReadableStream<Uint8Array> {
+  let reader = (response.body as ReadableStream<Uint8Array>).getReader();
+  let received = 0;
+  let resumes = 0;
+
+  const reopen = async (): Promise<ReadableStreamDefaultReader<Uint8Array> | undefined> => {
+    await new Promise((resolve) => setTimeout(resolve, 500 * resumes));
+    const next = await fetch(url, { headers: { Range: `bytes=${received}-` } });
+    const range = /^bytes (\d+)-\d+\/(\d+)$/.exec(next.headers?.get('content-range') ?? '');
+    const exact = range
+      ? +range[1] === received && +range[2] === totalBytes
+      : readContentLength(next) === totalBytes! - received;
+    if (next.status === 206 && exact && next.body) return next.body.getReader();
+    await next.body?.cancel().catch(() => undefined);
+    return undefined;
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller): Promise<void> {
+      for (;;) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) controller.close();
+          else {
+            received += value.length;
+            controller.enqueue(value);
+          }
+          return;
+        } catch (error) {
+          if (
+            !totalBytes ||
+            !received ||
+            received >= totalBytes ||
+            resumes++ >= MAX_RESUME_ATTEMPTS ||
+            (error as Error)?.name === 'AbortError'
+          ) {
+            throw error;
+          }
+          const next = await reopen().catch(() => undefined);
+          if (!next) throw error;
+          reader = next;
+        }
+      }
+    },
+    async cancel(reason): Promise<void> {
+      await reader.cancel?.(reason);
+    },
+  });
 }
 
 /**
