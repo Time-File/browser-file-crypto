@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Large downloads failed whole when the connection dropped midway.** `downloadAndDecrypt` and `downloadAndDecryptStream` now pick the download up again with a `Range` request from the first byte not yet received, up to 3 times, so a short network break no longer throws `DOWNLOAD_FAILED`. A resume is used only when the response had a Content-Length and the server answers `206` for exactly the rest of a file of that size; otherwise the original error is kept as `cause`, as before. Cross-origin servers must allow the `Range` request header in CORS.
+
 ## [1.3.1] - 2026-10-15
 
 ### Fixed
