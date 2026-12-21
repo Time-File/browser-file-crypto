@@ -169,6 +169,57 @@ describe('streaming downloads', () => {
       expect(saved).toHaveLength(0);
     });
 
+    it('resumes from the byte it stopped at when the connection drops midway', async () => {
+      const plaintext = randomBytes(20_000);
+      const encrypted = await streamEncrypt(plaintext, { password, chunkSize: 1024 });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          mockResponse(
+            bodyOf(encrypted, 1000, { afterBytes: 5000, error: new TypeError('network error') }),
+            encrypted.length
+          )
+        )
+        .mockResolvedValueOnce({
+          ...mockResponse(bodyOf(encrypted.slice(5000), 1000)),
+          status: 206,
+          headers: new Headers({
+            'content-range': `bytes 5000-${encrypted.length - 1}/${encrypted.length}`,
+          }),
+        });
+      globalThis.fetch = fetchMock;
+
+      await downloadAndDecrypt('https://example.com/large.enc', { password, fileName: 'large.bin' });
+
+      expect(await savedBytes()).toEqual(plaintext);
+      expect(fetchMock).toHaveBeenLastCalledWith('https://example.com/large.enc', {
+        headers: { Range: 'bytes=5000-' },
+      });
+    });
+
+    it('does not stitch on a resume answer that is not the requested range', async () => {
+      const encrypted = await streamEncrypt(randomBytes(20_000), { password, chunkSize: 1024 });
+      const networkError = new TypeError('network error');
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          mockResponse(
+            bodyOf(encrypted, 1000, { afterBytes: 5000, error: networkError }),
+            encrypted.length
+          )
+        )
+        .mockResolvedValueOnce(mockResponse(bodyOf(encrypted, 1000), encrypted.length));
+
+      const failure = await downloadAndDecrypt('https://example.com/large.enc', {
+        password,
+        fileName: 'large.bin',
+      }).catch((error: unknown) => error);
+
+      expect((failure as CryptoError).code).toBe('DOWNLOAD_FAILED');
+      expect((failure as CryptoError).cause).toBe(networkError);
+      expect(saved).toHaveLength(0);
+    });
+
     it('keeps the network error as cause when a single-shot body fails midway', async () => {
       const encrypted = new Uint8Array(
         await (await encryptFile(new Blob([randomBytes(8000)]), { password })).arrayBuffer()
